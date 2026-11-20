@@ -1,13 +1,28 @@
+use futures::channel::oneshot;
 use rodio::{ChannelCount, Sample, SampleRate, Source, source::SeekError};
-use std::time::Duration;
+use std::{fmt, time::Duration};
 
 //==================================================================================================
 // SourceRecoveryError
 //==================================================================================================
 
-pub struct SourceRecoveryError {
-    pub error: crossbeam_channel::TryRecvError,
-    pub recovery: SourceRecovery,
+pub enum SourceRecoveryError {
+    Empty(SourceRecovery),
+    Canceled {
+        error: oneshot::Canceled,
+        recovery: SourceRecovery,
+    },
+}
+
+impl fmt::Debug for SourceRecoveryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SourceRecoveryError::Empty(_) => f.write_str("Empty"),
+            SourceRecoveryError::Canceled { error, recovery: _ } => {
+                f.debug_struct("Canceled").field("error", error).finish()
+            }
+        }
+    }
 }
 
 //==================================================================================================
@@ -15,17 +30,19 @@ pub struct SourceRecoveryError {
 //==================================================================================================
 
 pub struct SourceRecovery {
-    source_rx: crossbeam_channel::Receiver<Box<dyn Source + Send + 'static>>,
+    source_rx: oneshot::Receiver<Box<dyn Source + Send + 'static>>,
 }
 
 impl SourceRecovery {
-    pub fn recover(self) -> Result<Box<dyn Source + Send + 'static>, SourceRecoveryError> {
-        self.source_rx
-            .try_recv()
-            .map_err(|error| SourceRecoveryError {
+    pub fn recover(mut self) -> Result<Box<dyn Source + Send + 'static>, SourceRecoveryError> {
+        match self.source_rx.try_recv() {
+            Ok(Some(source)) => Ok(source),
+            Ok(None) => Err(SourceRecoveryError::Empty(self)),
+            Err(error) => Err(SourceRecoveryError::Canceled {
                 error,
                 recovery: self,
-            })
+            }),
+        }
     }
 }
 
@@ -34,27 +51,24 @@ impl SourceRecovery {
 //==================================================================================================
 
 pub struct RecoverableSource {
-    source_tx: crossbeam_channel::Sender<Box<dyn Source + Send + 'static>>,
     inner: Option<Box<dyn Source + Send + 'static>>,
+    source_tx: Option<oneshot::Sender<Box<dyn Source + Send + 'static>>>,
 }
 
 impl Drop for RecoverableSource {
     fn drop(&mut self) {
-        if let Some(inner) = self.inner.take()
-            && let Err(e) = self.source_tx.send(inner)
-        {
-            // Don't konw how to handle this error?
-            self.inner = Some(e.0);
+        if let (Some(source_tx), Some(inner)) = (self.source_tx.take(), self.inner.take()) {
+            let _ = source_tx.send(inner);
         }
     }
 }
 
 impl RecoverableSource {
     pub fn new(source: Box<dyn Source + Send + 'static>) -> (Self, SourceRecovery) {
-        let (source_tx, source_rx) = crossbeam_channel::unbounded();
+        let (source_tx, source_rx) = oneshot::channel();
         let this = Self {
             inner: Some(source),
-            source_tx,
+            source_tx: Some(source_tx),
         };
         let recovery = SourceRecovery { source_rx };
 
@@ -95,6 +109,7 @@ impl Source for RecoverableSource {
         self.inner().channels()
     }
 
+    #[inline]
     fn sample_rate(&self) -> SampleRate {
         self.inner().sample_rate()
     }

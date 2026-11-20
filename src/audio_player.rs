@@ -1,6 +1,6 @@
 use super::{
     audio_file::AudioFile,
-    source_recovery::{RecoverableSource, SourceRecovery, SourceRecoveryError},
+    source_recovery::{RecoverableSource, SourceRecovery},
 };
 use bevy_asset::prelude::*;
 use bevy_ecs::prelude::*;
@@ -111,8 +111,7 @@ impl AudioPlayer {
                         .push_front(QueuedAudioSource::Any(Mutex::new(source)));
                 }
                 Err(e) => {
-                    let SourceRecoveryError { error, recovery: _ } = e;
-                    error!("Failed to recover source: {error}");
+                    error!("Failed to recover source: {e:?}");
                 }
             }
         }
